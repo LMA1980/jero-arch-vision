@@ -11,11 +11,12 @@ use jero_kernels_rvv::{
     BaselineKernel, VectorKernel, bf16_to_f32_ieee, bidirectional_attention_f32 as rvv_bidir_attn,
     conv2d_patch_embed_f32 as rvv_conv2d_patch_embed, dequantize_token_row, f16_to_f32_ieee,
     gelu_inplace_f32 as rvv_gelu_inplace, interpolate_2d_pos_embed_f32 as rvv_interp_2d_pos,
-    layernorm_f32 as rvv_layernorm, pixel_shuffle_merge_2x2_f32 as rvv_pixel_shuffle_2x2,
+    layernorm_f32 as rvv_layernorm, matmul_f32_rows_parallel, matmul_quant_parallel,
+    pixel_shuffle_merge_2x2_f32 as rvv_pixel_shuffle_2x2,
     pool_and_l2_normalize_f32 as rvv_pool_and_l2_norm,
-    resize_rgb_bilinear_norm_f32 as rvv_resize_rgb, vec_dot_bf16, vec_dot_f16, vec_dot_q2_k,
-    vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k,
-    vec_dot_q6_k, vec_dot_q8_0,
+    resize_rgb_bilinear_norm_f32 as rvv_resize_rgb, rmsnorm_unit_offset as rvv_rmsnorm_unit_offset,
+    vec_dot_bf16, vec_dot_f16, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1,
+    vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
 };
 
 #[cfg(feature = "with-kernels")]
@@ -633,7 +634,6 @@ impl<'a> MatrixSlice<'a> {
         expected_cols: usize,
     ) -> Result<Self, K3Error> {
         validate_2d_linear_shape(view, expected_rows, expected_cols)?;
-        validate_float_view_finite(view)?;
         Ok(Self {
             name: view.name(),
             quant: view.quant(),
@@ -650,7 +650,6 @@ impl<'a> MatrixSlice<'a> {
     ) -> Result<[Self; 3], K3Error> {
         let total_out = checked_mul(view.name(), 3, attn_dim)?;
         validate_2d_linear_shape(view, total_out, in_dim)?;
-        validate_float_view_finite(view)?;
         let quant = view.quant();
         let blk = quant.block_elements();
         if in_dim % blk != 0 {
@@ -705,14 +704,12 @@ impl<'a> MatrixSlice<'a> {
     }
 }
 
-fn matvec_f32_bytes(
-    out: &mut [f32],
+fn decode_f32_bytes_checked(
     name: &str,
     rows: usize,
     cols: usize,
     raw: &[u8],
-    input: &[f32],
-) -> Result<(), K3Error> {
+) -> Result<Vec<f32>, K3Error> {
     let expected_elems = checked_mul(name, rows, cols)?;
     let req_bytes = checked_mul(name, expected_elems, size_of::<f32>())?;
     if raw.len() < req_bytes {
@@ -726,27 +723,33 @@ fn matvec_f32_bytes(
             ),
         ));
     }
-    let mut chunk_buf = [0.0_f32; 256];
-    let stride_bytes = cols * size_of::<f32>();
-    for (r, out_slot) in out.iter_mut().enumerate() {
-        let row_bytes = &raw[r * stride_bytes..(r + 1) * stride_bytes];
-        let mut acc = 0.0_f32;
-        let mut col = 0_usize;
-        while col < cols {
-            let n = (cols - col).min(chunk_buf.len());
-            for (i, dst) in chunk_buf[..n].iter_mut().enumerate() {
-                let off = (col + i) * size_of::<f32>();
-                *dst = f32::from_le_bytes([
-                    row_bytes[off],
-                    row_bytes[off + 1],
-                    row_bytes[off + 2],
-                    row_bytes[off + 3],
-                ]);
-            }
-            acc += dot_f32(&chunk_buf[..n], &input[col..col + n]);
-            col += n;
+    let mut decoded = Vec::with_capacity(expected_elems);
+    for (idx, chunk) in raw[..req_bytes].chunks_exact(size_of::<f32>()).enumerate() {
+        let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !val.is_finite() {
+            return Err(bounds_err(
+                name,
+                size_of::<f32>(),
+                raw.len(),
+                format!("non-finite F32 weight ({val}) in '{name}' at element {idx}"),
+            ));
         }
-        *out_slot = acc;
+        decoded.push(val);
+    }
+    Ok(decoded)
+}
+
+fn matvec_f32_bytes(
+    out: &mut [f32],
+    name: &str,
+    rows: usize,
+    cols: usize,
+    raw: &[u8],
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let decoded = decode_f32_bytes_checked(name, rows, cols, raw)?;
+    for (r, out_slot) in out.iter_mut().enumerate() {
+        *out_slot = dot_f32(&decoded[r * cols..(r + 1) * cols], input);
     }
     Ok(())
 }
@@ -863,6 +866,67 @@ pub(crate) fn matvec_slice(
     validate_finite_slice(matrix.name, out)
 }
 
+#[cfg_attr(
+    miri,
+    expect(unused_variables, reason = "parallel bias threshold unused under miri")
+)]
+fn add_bias_seq_rows(out: &mut [f32], bias: Option<&[f32]>, out_dim: usize, seq_len: usize) {
+    let Some(b) = bias else {
+        return;
+    };
+    #[cfg(not(miri))]
+    if seq_len >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        out.par_chunks_exact_mut(out_dim).for_each(|row| {
+            for (dst, &bv) in row.iter_mut().zip(b.iter()) {
+                *dst += bv;
+            }
+        });
+        return;
+    }
+    for row in out.chunks_exact_mut(out_dim) {
+        for (dst, &bv) in row.iter_mut().zip(b.iter()) {
+            *dst += bv;
+        }
+    }
+}
+
+fn matmul_f32_batched_checked(
+    out: &mut [f32],
+    matrix: &MatrixSlice<'_>,
+    input: &[f32],
+    seq_len: usize,
+) -> Result<(), K3Error> {
+    let decoded = decode_f32_bytes_checked(matrix.name, matrix.rows, matrix.cols, matrix.raw)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        matmul_f32_rows_parallel(out, &decoded, input, seq_len, matrix.rows, matrix.cols)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        #[cfg(not(miri))]
+        if seq_len > 1 && matrix.rows.saturating_mul(matrix.cols) >= 1024 {
+            use rayon::prelude::*;
+            out.par_chunks_exact_mut(matrix.rows)
+                .zip(input.par_chunks_exact(matrix.cols))
+                .for_each(|(dst_row, src_row)| {
+                    for (r, dst) in dst_row.iter_mut().enumerate() {
+                        *dst = dot_f32(&decoded[r * matrix.cols..(r + 1) * matrix.cols], src_row);
+                    }
+                });
+            return Ok(());
+        }
+        for t in 0..seq_len {
+            let src_row = &input[t * matrix.cols..(t + 1) * matrix.cols];
+            let dst_row = &mut out[t * matrix.rows..(t + 1) * matrix.rows];
+            for (r, dst) in dst_row.iter_mut().enumerate() {
+                *dst = dot_f32(&decoded[r * matrix.cols..(r + 1) * matrix.cols], src_row);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Applies `out[t] = W * in[t] (+ bias)` over `[seq_len, in_dim] -> [seq_len, out_dim]`.
 #[expect(
     clippy::too_many_arguments,
@@ -902,16 +966,51 @@ pub(crate) fn linear_forward_seq(
             ),
         ));
     }
-    for t in 0..seq_len {
-        let in_row = &input[t * in_dim..(t + 1) * in_dim];
-        let out_row = &mut out[t * out_dim..(t + 1) * out_dim];
-        matvec_slice(out_row, matrix, in_row, arch)?;
-        if let Some(b) = bias {
-            for (dst, &bv) in out_row.iter_mut().zip(b.iter()) {
-                *dst += bv;
+    validate_finite_slice(matrix.name, input)?;
+    if seq_len == 1 {
+        matvec_slice(out, matrix, input, arch)?;
+    } else if matrix.quant == QuantType::F32 {
+        matmul_f32_batched_checked(out, matrix, input, seq_len)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        {
+            if !is_supported_vision_quant(matrix.quant) {
+                return Err(K3Error::unsupported_tensor_quant(
+                    arch,
+                    matrix.name,
+                    matrix.quant,
+                ));
+            }
+            let shape = [matrix.cols, matrix.rows];
+            let tv = TensorView::from_bytes(matrix.name, matrix.quant, &shape, 0, matrix.raw)?;
+            matmul_quant_parallel(out, &tv, input, seq_len)?;
+        }
+        #[cfg(not(feature = "with-kernels"))]
+        {
+            #[cfg(not(miri))]
+            if seq_len >= 4 && rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                out.par_chunks_exact_mut(out_dim)
+                    .zip(input.par_chunks_exact(in_dim))
+                    .try_for_each(|(out_row, in_row)| {
+                        matvec_slice(out_row, matrix, in_row, arch)
+                    })?;
+            } else {
+                for t in 0..seq_len {
+                    let in_row = &input[t * in_dim..(t + 1) * in_dim];
+                    let out_row = &mut out[t * out_dim..(t + 1) * out_dim];
+                    matvec_slice(out_row, matrix, in_row, arch)?;
+                }
+            }
+            #[cfg(miri)]
+            for t in 0..seq_len {
+                let in_row = &input[t * in_dim..(t + 1) * in_dim];
+                let out_row = &mut out[t * out_dim..(t + 1) * out_dim];
+                matvec_slice(out_row, matrix, in_row, arch)?;
             }
         }
     }
+    add_bias_seq_rows(out, bias, out_dim, seq_len);
     validate_finite_slice(matrix.name, out)
 }
 
@@ -934,6 +1033,14 @@ pub(crate) fn apply_layernorm_seq(
             "layernorm sequence slice length mismatch",
         ));
     }
+    #[cfg(not(miri))]
+    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return out
+            .par_chunks_exact_mut(hidden_dim)
+            .zip(input.par_chunks_exact(hidden_dim))
+            .try_for_each(|(dst, src)| layernorm_f32(dst, src, Some(weight), bias, eps));
+    }
     for t in 0..seq_len {
         let range = t * hidden_dim..(t + 1) * hidden_dim;
         layernorm_f32(
@@ -943,6 +1050,74 @@ pub(crate) fn apply_layernorm_seq(
             bias,
             eps,
         )?;
+    }
+    Ok(())
+}
+
+/// Computes unit-offset `RMSNorm` (`x / sqrt(mean(x^2) + eps) * (1.0 + weight)`) over a single
+/// vector (`HuggingFace` `Gemma3RMSNorm` convention).
+pub(crate) fn rmsnorm_unit_offset_f32(
+    out: &mut [f32],
+    input: &[f32],
+    weight: &[f32],
+    eps: f32,
+) -> Result<(), K3Error> {
+    let len = input.len();
+    if len == 0 || out.len() != len || weight.len() != len || !eps.is_finite() || eps <= 0.0_f32 {
+        return Err(bounds_err(
+            "rmsnorm_unit_offset",
+            len,
+            out.len(),
+            "invalid rmsnorm_unit_offset arguments or slice length mismatch",
+        ));
+    }
+    validate_finite_slice("rmsnorm_unit_offset_input", input)?;
+    validate_finite_slice("rmsnorm_unit_offset_weight", weight)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        rvv_rmsnorm_unit_offset(out, input, weight, eps)?;
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        #[expect(clippy::cast_precision_loss, reason = "vector length fits f32")]
+        let mean_sq = dot_f32(input, input) / (len as f32);
+        let inv_rms = 1.0_f32 / (mean_sq + eps).sqrt();
+        for ((dst, &x), &w) in out.iter_mut().zip(input.iter()).zip(weight.iter()) {
+            *dst = x * inv_rms * (1.0_f32 + w);
+        }
+    }
+    validate_finite_slice("rmsnorm_unit_offset_output", out)
+}
+
+/// Applies unit-offset `RMSNorm` per token across `[seq_len, hidden_dim]`.
+pub(crate) fn apply_rmsnorm_unit_offset_seq(
+    out: &mut [f32],
+    input: &[f32],
+    seq_len: usize,
+    hidden_dim: usize,
+    weight: &[f32],
+    eps: f32,
+) -> Result<(), K3Error> {
+    let total = checked_mul("rmsnorm_unit_offset_seq", seq_len, hidden_dim)?;
+    if out.len() != total || input.len() != total {
+        return Err(bounds_err(
+            "rmsnorm_unit_offset_seq",
+            total,
+            out.len(),
+            "rmsnorm_unit_offset sequence slice length mismatch",
+        ));
+    }
+    #[cfg(not(miri))]
+    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return out
+            .par_chunks_exact_mut(hidden_dim)
+            .zip(input.par_chunks_exact(hidden_dim))
+            .try_for_each(|(dst, src)| rmsnorm_unit_offset_f32(dst, src, weight, eps));
+    }
+    for t in 0..seq_len {
+        let range = t * hidden_dim..(t + 1) * hidden_dim;
+        rmsnorm_unit_offset_f32(&mut out[range.clone()], &input[range], weight, eps)?;
     }
     Ok(())
 }
@@ -998,6 +1173,14 @@ pub(crate) fn apply_rmsnorm_seq(
             out.len(),
             "rmsnorm sequence slice length mismatch",
         ));
+    }
+    #[cfg(not(miri))]
+    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return out
+            .par_chunks_exact_mut(hidden_dim)
+            .zip(input.par_chunks_exact(hidden_dim))
+            .try_for_each(|(dst, src)| rmsnorm_f32(dst, src, weight, eps));
     }
     for t in 0..seq_len {
         let range = t * hidden_dim..(t + 1) * hidden_dim;
@@ -1076,6 +1259,69 @@ pub(crate) fn spatial_avg_pool_2d_f32(
     validate_finite_slice("spatial_avg_pool_out", out_pooled)
 }
 
+fn decode_and_transpose_float_weights(
+    matrix: &MatrixSlice<'_>,
+) -> Result<Option<Vec<f32>>, K3Error> {
+    let in_dim = matrix.rows;
+    let out_dim = matrix.cols;
+    let total = checked_mul(matrix.name, in_dim, out_dim)?;
+    let mut transposed = vec![0.0_f32; total];
+    match matrix.quant {
+        QuantType::F32 => {
+            let decoded = decode_f32_bytes_checked(matrix.name, in_dim, out_dim, matrix.raw)?;
+            for r in 0..in_dim {
+                for c in 0..out_dim {
+                    transposed[c * in_dim + r] = decoded[r * out_dim + c];
+                }
+            }
+            Ok(Some(transposed))
+        }
+        QuantType::F16 | QuantType::BF16 => {
+            let req_bytes = checked_mul(matrix.name, total, size_of::<u16>())?;
+            if matrix.raw.len() < req_bytes {
+                return Err(bounds_err(
+                    matrix.name,
+                    req_bytes,
+                    matrix.raw.len(),
+                    format!(
+                        "transposed half matrix '{}' buffer length {} < required {req_bytes}",
+                        matrix.name,
+                        matrix.raw.len()
+                    ),
+                ));
+            }
+            let is_bf16 = matches!(matrix.quant, QuantType::BF16);
+            for (idx, chunk) in matrix.raw[..req_bytes]
+                .chunks_exact(size_of::<u16>())
+                .enumerate()
+            {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let val = if is_bf16 {
+                    bf16_to_f32_ieee(bits)
+                } else {
+                    f16_to_f32_ieee(bits)
+                };
+                if !val.is_finite() {
+                    return Err(bounds_err(
+                        matrix.name,
+                        size_of::<u16>(),
+                        matrix.raw.len(),
+                        format!(
+                            "non-finite transposed weight ({val}) in '{}' at element {idx}",
+                            matrix.name
+                        ),
+                    ));
+                }
+                let r = idx / out_dim;
+                let c = idx % out_dim;
+                transposed[c * in_dim + r] = val;
+            }
+            Ok(Some(transposed))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Applies `out[t] = input[t] @ W (+ bias)` where `matrix` stores `[in_dim, out_dim]` rows
 /// (e.g. Gemma-3 `mm.input_projection.weight`).
 #[expect(
@@ -1127,16 +1373,63 @@ pub(crate) fn linear_forward_seq_transposed(
             ),
         ));
     }
+    validate_finite_slice(matrix.name, input)?;
+    if seq_len > 1
+        && let Some(weights_t) = decode_and_transpose_float_weights(matrix)?
+    {
+        #[cfg(feature = "with-kernels")]
+        matmul_f32_rows_parallel(out, &weights_t, input, seq_len, out_dim, in_dim)?;
+        #[cfg(not(feature = "with-kernels"))]
+        {
+            #[cfg(not(miri))]
+            if out_dim.saturating_mul(in_dim) >= 1024 && rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                out.par_chunks_exact_mut(out_dim)
+                    .zip(input.par_chunks_exact(in_dim))
+                    .for_each(|(dst_row, src_row)| {
+                        for (c, dst) in dst_row.iter_mut().enumerate() {
+                            *dst = dot_f32(&weights_t[c * in_dim..(c + 1) * in_dim], src_row);
+                        }
+                    });
+            } else {
+                for t in 0..seq_len {
+                    let src_row = &input[t * in_dim..(t + 1) * in_dim];
+                    let dst_row = &mut out[t * out_dim..(t + 1) * out_dim];
+                    for (c, dst) in dst_row.iter_mut().enumerate() {
+                        *dst = dot_f32(&weights_t[c * in_dim..(c + 1) * in_dim], src_row);
+                    }
+                }
+            }
+            #[cfg(miri)]
+            for t in 0..seq_len {
+                let src_row = &input[t * in_dim..(t + 1) * in_dim];
+                let dst_row = &mut out[t * out_dim..(t + 1) * out_dim];
+                for (c, dst) in dst_row.iter_mut().enumerate() {
+                    *dst = dot_f32(&weights_t[c * in_dim..(c + 1) * in_dim], src_row);
+                }
+            }
+        }
+        add_bias_seq_rows(out, bias, out_dim, seq_len);
+        return validate_finite_slice(matrix.name, out);
+    }
+
+    #[cfg(not(miri))]
+    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        out.par_chunks_exact_mut(out_dim)
+            .zip(input.par_chunks_exact(in_dim))
+            .try_for_each(|(out_row, in_row)| {
+                matvec_transposed_slice(out_row, matrix, in_row, arch)
+            })?;
+        add_bias_seq_rows(out, bias, out_dim, seq_len);
+        return validate_finite_slice(matrix.name, out);
+    }
     for t in 0..seq_len {
         let in_row = &input[t * in_dim..(t + 1) * in_dim];
         let out_row = &mut out[t * out_dim..(t + 1) * out_dim];
         matvec_transposed_slice(out_row, matrix, in_row, arch)?;
-        if let Some(b) = bias {
-            for (dst, &bv) in out_row.iter_mut().zip(b.iter()) {
-                *dst += bv;
-            }
-        }
     }
+    add_bias_seq_rows(out, bias, out_dim, seq_len);
     validate_finite_slice(matrix.name, out)
 }
 

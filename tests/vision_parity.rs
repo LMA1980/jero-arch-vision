@@ -1119,6 +1119,9 @@ fn gemma3_gguf_mmproj_swapped_ffn_and_avg_pool_parity_with_safetensors() {
         .into_iter()
         .map(|v| 1.0 + v * 0.5)
         .collect();
+    // HF Gemma3RMSNorm stores zero-centered weights (`w_hf = w_gguf - 1.0`, forward multiplies `1 + w_hf`),
+    // whereas upstream `llama.cpp` GGUF conversion pre-adds `+1.0` (`mm.soft_emb_norm.weight`).
+    let soft_norm_hf_w: Vec<f32> = soft_norm_w.iter().map(|&v| v - 1.0).collect();
     // Transposed [in=hidden, out=llm_dim] row-major weight matrix
     let mm_proj_w = quantize_roundtrip_f16(&pattern_vec(hidden * llm_dim, 217));
 
@@ -1405,7 +1408,7 @@ fn gemma3_gguf_mmproj_swapped_ffn_and_avg_pool_parity_with_safetensors() {
         (
             "multi_modal_projector.mm_soft_emb_norm.weight",
             vec![hidden],
-            &soft_norm_w,
+            &soft_norm_hf_w,
         ),
         (
             "multi_modal_projector.mm_input_projection_weight",
