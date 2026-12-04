@@ -9,10 +9,10 @@
 use jero_core::{GgufFile, K3Error, ModelMetadata, ModelWeights, SafeTensorsFile, TensorView};
 
 use crate::kernels::{
-    MatrixSlice, apply_layernorm_seq, apply_rmsnorm_seq, bounds_err, checked_mul, decode_1d_view,
-    decode_optional_1d, gelu_inplace_f32, infer_2d_other_dim, linear_forward_seq,
-    linear_forward_seq_transposed, lookup_first_tensor, lookup_optional_tensor, mismatch_err,
-    pixel_shuffle_merge_2x2_f32, spatial_avg_pool_2d_f32, validate_2d_linear_shape,
+    MatrixSlice, apply_layernorm_seq, apply_rmsnorm_seq, apply_rmsnorm_unit_offset_seq, bounds_err,
+    checked_mul, decode_1d_view, decode_optional_1d, gelu_inplace_f32, infer_2d_other_dim,
+    linear_forward_seq, linear_forward_seq_transposed, lookup_first_tensor, lookup_optional_tensor,
+    mismatch_err, pixel_shuffle_merge_2x2_f32, spatial_avg_pool_2d_f32, validate_2d_linear_shape,
     validate_finite_slice,
 };
 use crate::vit::{ClipVisionRecipe, SiglipVisionRecipe, VisionTokens};
@@ -949,7 +949,13 @@ fn apply_optional_seq_rmsnorm(
     };
     let norm_w = decode_1d_view(&norm_w_view, hidden_dim, arch)?;
     let mut out = vec![0.0_f32; input.len()];
-    apply_rmsnorm_seq(&mut out, input, token_count, hidden_dim, &norm_w, norm_eps)?;
+    // HuggingFace `Gemma3RMSNorm` stores zero-centered weights (`output = rms(x) * (1 + w)`),
+    // whereas `llama.cpp` `convert_hf_to_gguf.py` pre-adds `+1.0` into `mm.soft_emb_norm*`.
+    if norm_w_view.name() == "multi_modal_projector.mm_soft_emb_norm.weight" {
+        apply_rmsnorm_unit_offset_seq(&mut out, input, token_count, hidden_dim, &norm_w, norm_eps)?;
+    } else {
+        apply_rmsnorm_seq(&mut out, input, token_count, hidden_dim, &norm_w, norm_eps)?;
+    }
     Ok(Some(out))
 }
 
@@ -1004,7 +1010,7 @@ fn linear_proj_is_transposed(
     } else if in_dim != out_dim {
         shape[0] == in_dim && shape[1] == out_dim
     } else {
-        false
+        view.name() == "multi_modal_projector.mm_input_projection_weight"
     }
 }
 
