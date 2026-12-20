@@ -13,11 +13,52 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![forbid(unsafe_code)]
 
+pub mod anime_sr;
+pub mod cad_pcb_qa;
+pub mod depth;
+pub mod detection;
+pub mod isp_watermark;
 mod kernels;
 pub mod mmproj;
+pub mod ocr;
+pub mod scientific_vision;
+pub mod segmentation;
+mod spatial_kernels;
+pub mod tracking_pose;
+pub mod ui_audit;
+pub mod vfi_manga;
+pub mod visual_qoe;
 pub mod vit;
 
+pub use anime_sr::{Anime4kRecipe, RealEsrganAnimeRecipe};
+pub use cad_pcb_qa::{
+    CadGlitchKind, CadVisualFinding, CameraAngle, OpenScadVisualQaInspector, PcbDrcVisionInspector,
+    PcbLayerRasters, SchematicSymbol,
+};
+pub use depth::{DepthAnythingV2Recipe, DepthPrediction, DepthScaleMode};
+pub use detection::{NormalizedDetection, RtDetrRecipe, YoloDetectorRecipe};
+pub use isp_watermark::{
+    MAX_NILUT_MODEL_BYTES, NafNetRestormerIspRecipe, NilutColorGradeRecipe, WamWatermarkRecipe,
+};
 pub use mmproj::{VisionEncoderConfig, VlmMmprojBridge};
+pub use ocr::{
+    DocumentLayoutRecipe, LayoutCategory, LayoutRegion, OcrDecodedSequence, RawLayoutProposal,
+    TrOcrGotRecipe,
+};
+pub use scientific_vision::{
+    GeoSegmentationResult, GeoSpatialVitRecipe, MedSam3dRecipe, PHI_DICOM_TAGS, dice_score_3d,
+    reject_dicom_phi_tags, strip_dicom_phi_tags,
+};
+pub use segmentation::{
+    Sam2MaskPrediction, Sam2MemoryBank, Sam2MemoryEntry, Sam2SegmentationRecipe,
+};
+pub use tracking_pose::{
+    ByteTrackBotSortTracker, LidarBox3d, Mast3rSlamRecipe, PointPillarsRecipe, RtmPoseHamerRecipe,
+    SignLanguagePoseFrame, TrackedObject,
+};
+pub use ui_audit::{GuiControlElement, OmniParserV2Recipe, compute_apca_lc};
+pub use vfi_manga::{MangaBubbleSpan, MangaOcrRecipe, RifeVfiRecipe, VfiDecision, VfiFrameOutput};
+pub use visual_qoe::{DEFAULT_JUDGE_DIGEST, LpipsDistsJudge, PreferenceRewardHead};
 pub use vit::{ClipVisionRecipe, SiglipVisionRecipe, VisionTokens};
 
 /// Canonical crate identifier for this architecture recipe package.
