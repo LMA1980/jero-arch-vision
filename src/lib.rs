@@ -20,6 +20,7 @@ pub mod detection;
 pub mod isp_watermark;
 mod kernels;
 pub mod mmproj;
+pub mod molmo3;
 pub mod ocr;
 pub mod scientific_vision;
 pub mod segmentation;
@@ -41,6 +42,10 @@ pub use isp_watermark::{
     MAX_NILUT_MODEL_BYTES, NafNetRestormerIspRecipe, NilutColorGradeRecipe, WamWatermarkRecipe,
 };
 pub use mmproj::{VisionEncoderConfig, VlmMmprojBridge};
+pub use molmo3::{
+    Molmo3ConnectorAct, Molmo3CropConfig, Molmo3CropSet, Molmo3PoolMode, Molmo3VisionRecipe,
+    Molmo3VlmBridge, tile_image_multicrop,
+};
 pub use ocr::{
     DocumentLayoutRecipe, LayoutCategory, LayoutRegion, OcrDecodedSequence, RawLayoutProposal,
     TrOcrGotRecipe,
