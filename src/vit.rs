@@ -22,9 +22,9 @@ use crate::kernels::{
     decode_all_finite, decode_optional_1d, decode_required_1d, gelu_inplace_f32,
     infer_2d_other_dim, interpolate_2d_pos_embed_f32, is_supported_vision_quant, layernorm_f32,
     linear_forward_seq, lookup_first_tensor, lookup_optional_tensor, matvec_slice, mismatch_err,
-    pool_and_l2_normalize_f32, quick_gelu_inplace, resize_rgb_bilinear_norm_f32, validate_1d_view,
-    validate_2d_linear_shape, validate_finite_slice, validate_float_view_finite,
-    validate_view_ready,
+    pool_and_l2_normalize_f32, quick_gelu_inplace, resize_rgb_bilinear_norm_f32,
+    resolve_nvfp4_global_scale, validate_1d_view, validate_2d_linear_shape, validate_finite_slice,
+    validate_float_view_finite, validate_view_ready,
 };
 
 const CLIP_IMAGE_MEAN: [f32; 3] = [0.481_454_66_f32, 0.457_827_5_f32, 0.408_210_73_f32];
@@ -157,7 +157,7 @@ const LAYER_DOWN_WEIGHT_SUFFIXES: &[&str] =
     &["ffn_down.weight", "ffn_fc2.weight", "mlp.fc2.weight"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VitActivation {
+pub(crate) enum VitActivation {
     QuickGelu,
     GeluTanh,
 }
@@ -1272,21 +1272,21 @@ fn exact_isqrt(n: usize) -> Option<usize> {
 // Shared ViT Encoder & Standalone Embedding Engine
 // ============================================================================
 
-struct VitEncoderConfig<'a> {
-    architecture: &'a str,
-    image_size: usize,
-    patch_size: usize,
-    in_channels: usize,
-    num_layers: usize,
-    hidden_dim: usize,
-    ffn_dim: usize,
-    n_heads: usize,
-    head_dim: usize,
-    projection_dim: Option<usize>,
-    norm_eps: f32,
-    activation: VitActivation,
-    use_cls_token: bool,
-    use_map_head: bool,
+pub(crate) struct VitEncoderConfig<'a> {
+    pub(crate) architecture: &'a str,
+    pub(crate) image_size: usize,
+    pub(crate) patch_size: usize,
+    pub(crate) in_channels: usize,
+    pub(crate) num_layers: usize,
+    pub(crate) hidden_dim: usize,
+    pub(crate) ffn_dim: usize,
+    pub(crate) n_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) projection_dim: Option<usize>,
+    pub(crate) norm_eps: f32,
+    pub(crate) activation: VitActivation,
+    pub(crate) use_cls_token: bool,
+    pub(crate) use_map_head: bool,
 }
 
 fn preprocess_rgb_hwc_impl(
@@ -1305,7 +1305,7 @@ fn preprocess_rgb_hwc_impl(
     Ok(out_chw)
 }
 
-fn validate_encoder_config(cfg: &VitEncoderConfig<'_>) -> Result<usize, K3Error> {
+pub(crate) fn validate_encoder_config(cfg: &VitEncoderConfig<'_>) -> Result<usize, K3Error> {
     if cfg.image_size == 0
         || cfg.patch_size == 0
         || cfg.in_channels == 0
@@ -1412,7 +1412,18 @@ fn validate_vit_model(
     Ok(())
 }
 
-fn validate_vit_stem_and_head(
+fn validate_nvfp4_view_scale(
+    weights: &dyn ModelWeights,
+    view: &TensorView<'_>,
+    arch: &str,
+) -> Result<(), K3Error> {
+    if view.quant() == QuantType::NVFP4 {
+        let _ = resolve_nvfp4_global_scale(weights, view.name(), arch)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_vit_stem_and_head(
     cfg: &VitEncoderConfig<'_>,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
@@ -1467,6 +1478,7 @@ fn validate_vit_stem_and_head(
 
     if let Some(proj_w) = lookup_optional_tensor(weights, VISUAL_PROJ_WEIGHT_ALIASES)? {
         validate_view_ready(&proj_w, arch)?;
+        validate_nvfp4_view_scale(weights, &proj_w, arch)?;
         let out_dim = if let Some(expected_proj) = cfg.projection_dim {
             validate_2d_linear_shape(&proj_w, expected_proj, d)?;
             expected_proj
@@ -1495,7 +1507,7 @@ fn validate_optional_layer_1d(
     Ok(())
 }
 
-fn validate_vit_layer_weights(
+pub(crate) fn validate_vit_layer_weights(
     cfg: &VitEncoderConfig<'_>,
     weights: &dyn ModelWeights,
     layer: usize,
@@ -1518,6 +1530,7 @@ fn validate_vit_layer_weights(
     if let Some(q_w) = lookup_optional_tensor(weights, &q_refs)? {
         validate_2d_linear_shape(&q_w, attn_dim, d)?;
         validate_view_ready(&q_w, arch)?;
+        validate_nvfp4_view_scale(weights, &q_w, arch)?;
         for (sufs, name) in [
             (
                 LAYER_K_WEIGHT_SUFFIXES,
@@ -1531,6 +1544,7 @@ fn validate_vit_layer_weights(
             let w = lookup_layer_tensor(weights, layer, sufs, &name)?;
             validate_2d_linear_shape(&w, attn_dim, d)?;
             validate_view_ready(&w, arch)?;
+            validate_nvfp4_view_scale(weights, &w, arch)?;
         }
     } else {
         let qkv_w = lookup_layer_tensor(
@@ -1542,6 +1556,7 @@ fn validate_vit_layer_weights(
         let fused_out = checked_mul(qkv_w.name(), 3, attn_dim)?;
         validate_2d_linear_shape(&qkv_w, fused_out, d)?;
         validate_view_ready(&qkv_w, arch)?;
+        validate_nvfp4_view_scale(weights, &qkv_w, arch)?;
     }
 
     let out_w = lookup_layer_tensor(
@@ -1552,6 +1567,7 @@ fn validate_vit_layer_weights(
     )?;
     validate_2d_linear_shape(&out_w, d, attn_dim)?;
     validate_view_ready(&out_w, arch)?;
+    validate_nvfp4_view_scale(weights, &out_w, arch)?;
 
     let ln2_w = lookup_layer_tensor(
         weights,
@@ -1562,7 +1578,9 @@ fn validate_vit_layer_weights(
     validate_1d_view(&ln2_w, d, arch)?;
     validate_optional_layer_1d(weights, layer, LAYER_LN2_BIAS_SUFFIXES, d, arch)?;
 
-    let _ = resolve_vit_layer_ffn(cfg, weights, layer)?;
+    let ffn = resolve_vit_layer_ffn(cfg, weights, layer)?;
+    validate_nvfp4_view_scale(weights, &ffn.fc1_w, arch)?;
+    validate_nvfp4_view_scale(weights, &ffn.fc2_w, arch)?;
     Ok(())
 }
 
@@ -2245,9 +2263,12 @@ fn run_vit_layer(
             &["attn_v.weight", "self_attn.v_proj.weight"],
             &format!("v.blk.{layer}.attn_v.weight"),
         )?;
-        let q_mat = MatrixSlice::from_view(&q_view, attn_dim, hidden_dim)?;
-        let k_mat = MatrixSlice::from_view(&k_view, attn_dim, hidden_dim)?;
-        let v_mat = MatrixSlice::from_view(&v_view, attn_dim, hidden_dim)?;
+        let q_mat =
+            MatrixSlice::from_view_with_weights(&q_view, weights, attn_dim, hidden_dim, arch)?;
+        let k_mat =
+            MatrixSlice::from_view_with_weights(&k_view, weights, attn_dim, hidden_dim, arch)?;
+        let v_mat =
+            MatrixSlice::from_view_with_weights(&v_view, weights, attn_dim, hidden_dim, arch)?;
 
         let q_bias = lookup_optional_layer_1d(
             weights,
@@ -2314,7 +2335,9 @@ fn run_vit_layer(
             ],
             &format!("v.blk.{layer}.attn_q.weight"),
         )?;
-        let [q_mat, k_mat, v_mat] = MatrixSlice::split_fused_3way(&qkv_view, attn_dim, hidden_dim)?;
+        let [q_mat, k_mat, v_mat] = MatrixSlice::split_fused_3way_with_weights(
+            &qkv_view, weights, attn_dim, hidden_dim, arch,
+        )?;
         let qkv_bias = lookup_optional_layer_1d(
             weights,
             layer,
@@ -2398,7 +2421,8 @@ fn run_vit_layer(
         ],
         &format!("v.blk.{layer}.attn_out.weight"),
     )?;
-    let attn_out_mat = MatrixSlice::from_view(&attn_out_view, hidden_dim, attn_dim)?;
+    let attn_out_mat =
+        MatrixSlice::from_view_with_weights(&attn_out_view, weights, hidden_dim, attn_dim, arch)?;
     let attn_out_bias = lookup_optional_layer_1d(
         weights,
         layer,
@@ -2462,7 +2486,8 @@ fn run_vit_layer(
 
     // 6. MLP (`ffn_up` -> QuickGELU / GELU_tanh -> `ffn_down`, handling swapped GGUF naming) + Residual
     let ffn = resolve_vit_layer_ffn(cfg, weights, layer)?;
-    let ffn_up_mat = MatrixSlice::from_view(&ffn.fc1_w, cfg.ffn_dim, hidden_dim)?;
+    let ffn_up_mat =
+        MatrixSlice::from_view_with_weights(&ffn.fc1_w, weights, cfg.ffn_dim, hidden_dim, arch)?;
     let ffn_up_bias = ffn
         .fc1_b
         .as_ref()
@@ -2484,7 +2509,8 @@ fn run_vit_layer(
         VitActivation::GeluTanh => gelu_inplace_f32(&mut scratch.mlp_hidden)?,
     }
 
-    let ffn_down_mat = MatrixSlice::from_view(&ffn.fc2_w, hidden_dim, cfg.ffn_dim)?;
+    let ffn_down_mat =
+        MatrixSlice::from_view_with_weights(&ffn.fc2_w, weights, hidden_dim, cfg.ffn_dim, arch)?;
     let ffn_down_bias = ffn
         .fc2_b
         .as_ref()
@@ -2574,6 +2600,93 @@ fn run_vit_encoder(
     })
 }
 
+/// Runs the shared `ViT` encoder through the maximum requested layer and concatenates the spatial
+/// patch outputs of every layer listed in `feature_layers` channel-wise (`[grid_h * grid_w,
+/// feature_layers.len() * hidden_dim]`, with `[CLS]` stripped when `cfg.use_cls_token` is `true`).
+pub(crate) fn run_vit_encoder_multilayer(
+    cfg: &VitEncoderConfig<'_>,
+    weights: &dyn ModelWeights,
+    vision_pixels: &[f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+    feature_layers: &[usize],
+) -> Result<VisionTokens, K3Error> {
+    let attn_dim = validate_encoder_config(cfg)?;
+    if feature_layers.is_empty() {
+        return Err(mismatch_err(
+            cfg.architecture,
+            "feature_layers must contain at least one layer index",
+        ));
+    }
+    let mut max_layer = 0_usize;
+    for &layer_idx in feature_layers {
+        if layer_idx >= cfg.num_layers {
+            return Err(mismatch_err(
+                cfg.architecture,
+                format!(
+                    "feature layer index {layer_idx} out of bounds for num_layers={}",
+                    cfg.num_layers
+                ),
+            ));
+        }
+        max_layer = max_layer.max(layer_idx);
+    }
+
+    let (grid_h, grid_w, n_patches) =
+        validate_vision_input_pixels(cfg, vision_pixels, channels, height, width)?;
+    let (mut seq_hidden, seq_len) = embed_patches_and_positions(
+        cfg,
+        weights,
+        vision_pixels,
+        channels,
+        height,
+        width,
+        grid_h,
+        grid_w,
+        n_patches,
+    )?;
+
+    let concat_dim = checked_mul(cfg.architecture, feature_layers.len(), cfg.hidden_dim)?;
+    let out_elems = checked_mul(cfg.architecture, n_patches, concat_dim)?;
+    let mut concat_tokens = vec![0.0_f32; out_elems];
+    let patch_offset = if cfg.use_cls_token { cfg.hidden_dim } else { 0 };
+
+    let mut scratch = EncoderScratch::new(seq_len, cfg.hidden_dim, attn_dim, cfg.ffn_dim)?;
+    for layer in 0..=max_layer {
+        run_vit_layer(
+            cfg,
+            weights,
+            layer,
+            seq_len,
+            attn_dim,
+            &mut seq_hidden,
+            &mut scratch,
+        )?;
+        for (slot, &target_layer) in feature_layers.iter().enumerate() {
+            if target_layer == layer {
+                let col_off = slot * cfg.hidden_dim;
+                for p in 0..n_patches {
+                    let src_start = patch_offset + p * cfg.hidden_dim;
+                    let dst_start = p * concat_dim + col_off;
+                    concat_tokens[dst_start..dst_start + cfg.hidden_dim]
+                        .copy_from_slice(&seq_hidden[src_start..src_start + cfg.hidden_dim]);
+                }
+            }
+        }
+    }
+
+    validate_finite_slice("vit_multilayer_output", &concat_tokens)?;
+    Ok(VisionTokens {
+        tokens: concat_tokens,
+        seq_len: n_patches,
+        grid_h,
+        grid_w,
+        hidden_dim: concat_dim,
+        has_cls_token: false,
+    })
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "MAP attention pooling coordinates Q/K/V cross-attention over probe + LayerNorm + GELU MLP"
@@ -2602,8 +2715,13 @@ fn run_siglip_map_head(
             "vision_model.head.attention.in_proj_weight",
         ],
     )? {
-        let [q_mat, k_mat, v_mat] =
-            MatrixSlice::split_fused_3way(&in_proj_view, attn_dim, hidden_dim)?;
+        let [q_mat, k_mat, v_mat] = MatrixSlice::split_fused_3way_with_weights(
+            &in_proj_view,
+            weights,
+            attn_dim,
+            hidden_dim,
+            arch,
+        )?;
         let bias = decode_optional_1d(
             weights,
             &[
@@ -2672,9 +2790,12 @@ fn run_siglip_map_head(
             ],
             "v.head.attn_v.weight",
         )?;
-        let q_mat = MatrixSlice::from_view(&q_view, attn_dim, hidden_dim)?;
-        let k_mat = MatrixSlice::from_view(&k_view, attn_dim, hidden_dim)?;
-        let v_mat = MatrixSlice::from_view(&v_view, attn_dim, hidden_dim)?;
+        let q_mat =
+            MatrixSlice::from_view_with_weights(&q_view, weights, attn_dim, hidden_dim, arch)?;
+        let k_mat =
+            MatrixSlice::from_view_with_weights(&k_view, weights, attn_dim, hidden_dim, arch)?;
+        let v_mat =
+            MatrixSlice::from_view_with_weights(&v_view, weights, attn_dim, hidden_dim, arch)?;
         let qb = decode_optional_1d(
             weights,
             &[
@@ -2789,7 +2910,8 @@ fn run_siglip_map_head(
         ],
         "v.head.attn_out.weight",
     )?;
-    let out_proj_mat = MatrixSlice::from_view(&out_proj_view, hidden_dim, attn_dim)?;
+    let out_proj_mat =
+        MatrixSlice::from_view_with_weights(&out_proj_view, weights, hidden_dim, attn_dim, arch)?;
     let out_proj_bias = decode_optional_1d(
         weights,
         &[
@@ -2856,7 +2978,8 @@ fn run_siglip_map_head(
         "v.head.mlp.fc1.weight",
     )?;
     let head_ffn_dim = infer_2d_other_dim(&fc1_view, hidden_dim, "MAP head fc1")?;
-    let fc1_mat = MatrixSlice::from_view(&fc1_view, head_ffn_dim, hidden_dim)?;
+    let fc1_mat =
+        MatrixSlice::from_view_with_weights(&fc1_view, weights, head_ffn_dim, hidden_dim, arch)?;
     let fc1_bias = decode_optional_1d(
         weights,
         &[
@@ -2891,7 +3014,8 @@ fn run_siglip_map_head(
         ],
         "v.head.mlp.fc2.weight",
     )?;
-    let fc2_mat = MatrixSlice::from_view(&fc2_view, hidden_dim, head_ffn_dim)?;
+    let fc2_mat =
+        MatrixSlice::from_view_with_weights(&fc2_view, weights, hidden_dim, head_ffn_dim, arch)?;
     let fc2_bias = decode_optional_1d(
         weights,
         &[
@@ -2961,13 +3085,15 @@ fn pool_and_project_embedding(
         validate_float_view_finite(&proj_view)?;
         let out_dim = match cfg.projection_dim {
             Some(p) => {
-                let mat = MatrixSlice::from_view(&proj_view, p, hidden_dim)?;
+                let mat =
+                    MatrixSlice::from_view_with_weights(&proj_view, weights, p, hidden_dim, arch)?;
                 let _ = mat;
                 p
             }
             None => infer_2d_other_dim(&proj_view, hidden_dim, "visual_projection")?,
         };
-        let proj_mat = MatrixSlice::from_view(&proj_view, out_dim, hidden_dim)?;
+        let proj_mat =
+            MatrixSlice::from_view_with_weights(&proj_view, weights, out_dim, hidden_dim, arch)?;
         let proj_bias = decode_optional_1d(weights, VISUAL_PROJ_BIAS_ALIASES, out_dim, arch)?;
 
         let pooled_vec = if let Some(v) = raw_seq {

@@ -814,7 +814,8 @@ impl VlmMmprojBridge {
         if let Some((fc1_idx, fc1_view)) = lookup_optional_indexed(weights, MLP_FC1_WEIGHT_ALIASES)
         {
             let mlp_hidden = infer_2d_other_dim(&fc1_view, in_dim, "mmproj.fc1")?;
-            let fc1_mat = MatrixSlice::from_view(&fc1_view, mlp_hidden, in_dim)?;
+            let fc1_mat =
+                MatrixSlice::from_view_with_weights(&fc1_view, weights, mlp_hidden, in_dim, arch)?;
             let fc1_bias = decode_matching_or_any_bias(
                 weights,
                 fc1_idx,
@@ -832,7 +833,8 @@ impl VlmMmprojBridge {
             } else {
                 infer_2d_other_dim(&fc2_view, mlp_hidden, "mmproj.fc2")?
             };
-            let fc2_mat = MatrixSlice::from_view(&fc2_view, out_dim, mlp_hidden)?;
+            let fc2_mat =
+                MatrixSlice::from_view_with_weights(&fc2_view, weights, out_dim, mlp_hidden, arch)?;
             let fc2_bias =
                 decode_matching_or_any_bias(weights, fc2_idx, MLP_FC2_BIAS_ALIASES, out_dim, arch)?;
 
@@ -875,7 +877,8 @@ impl VlmMmprojBridge {
         let lin_bias = decode_optional_1d(weights, LINEAR_PROJ_BIAS_ALIASES, out_dim, arch)?;
         let mut out = vec![0.0_f32; checked_mul("mmproj.linear.out", num_tokens, out_dim)?];
         if is_transposed {
-            let lin_mat = MatrixSlice::from_view(&lin_view, in_dim, out_dim)?;
+            let lin_mat =
+                MatrixSlice::from_view_with_weights(&lin_view, weights, in_dim, out_dim, arch)?;
             linear_forward_seq_transposed(
                 &mut out,
                 &lin_mat,
@@ -887,7 +890,8 @@ impl VlmMmprojBridge {
                 arch,
             )?;
         } else {
-            let lin_mat = MatrixSlice::from_view(&lin_view, out_dim, in_dim)?;
+            let lin_mat =
+                MatrixSlice::from_view_with_weights(&lin_view, weights, out_dim, in_dim, arch)?;
             linear_forward_seq(
                 &mut out,
                 &lin_mat,

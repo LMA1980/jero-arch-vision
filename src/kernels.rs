@@ -4,7 +4,9 @@
 //! enabled and provides portable scalar equivalents under `--no-default-features` so every test and
 //! validation gate compiles and passes across both feature configurations.
 
-use jero_core::{K3Error, ModelWeights, QuantType, TensorView};
+use jero_core::{
+    K3Error, ModelWeights, QuantType, TensorView, decode_mxfp8_block, decode_nvfp4_block,
+};
 
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
@@ -99,11 +101,16 @@ pub(crate) const fn is_supported_vision_quant(quant: QuantType) -> bool {
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
+                | QuantType::NVFP4
+                | QuantType::MXFP8
         )
     }
     #[cfg(not(feature = "with-kernels"))]
     {
-        matches!(quant, QuantType::F32 | QuantType::F16 | QuantType::BF16)
+        matches!(
+            quant,
+            QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::NVFP4 | QuantType::MXFP8
+        )
     }
 }
 
@@ -153,6 +160,291 @@ pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     {
         a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
     }
+}
+
+/// Evaluates `SiLU` (`x * sigmoid(x)`) in-place across finite activations.
+pub(crate) fn silu_inplace_f32(values: &mut [f32]) -> Result<(), K3Error> {
+    if values.is_empty() {
+        return Err(bounds_err(
+            "silu",
+            size_of::<f32>(),
+            0,
+            "silu input slice cannot be empty",
+        ));
+    }
+    validate_finite_slice("silu", values)?;
+    for val in values.iter_mut() {
+        let x = *val;
+        *val = if x >= 88.0_f32 {
+            x
+        } else if x <= -88.0_f32 {
+            0.0_f32
+        } else {
+            x / (1.0_f32 + (-x).exp())
+        };
+    }
+    Ok(())
+}
+
+/// Resolves the canonical `<stem>.weight_scale_2` (or `<tensor>.weight_scale_2`) tensor name
+/// for an `NVFP4` quantized weight tensor.
+pub(crate) fn nvfp4_global_scale_name(tensor_name: &str) -> String {
+    if let Some(stem) = tensor_name.strip_suffix(".weight") {
+        format!("{stem}.weight_scale_2")
+    } else {
+        format!("{tensor_name}.weight_scale_2")
+    }
+}
+
+/// Looks up and validates an optional scalar `NVFP4` global scale (`weight_scale_2`).
+///
+/// Returns `1.0_f32` when absent, and fails closed if the scale tensor is malformed, non-scalar,
+/// truncated, uses an unsupported quantization type, or decodes to `NaN` / `±Inf`.
+pub(crate) fn resolve_nvfp4_global_scale(
+    weights: &dyn ModelWeights,
+    tensor_name: &str,
+    arch: &str,
+) -> Result<f32, K3Error> {
+    let scale_name = nvfp4_global_scale_name(tensor_name);
+    if !weights.contains_tensor(&scale_name) {
+        return Ok(1.0_f32);
+    }
+    let scale_view = weights.tensor(&scale_name)?;
+    if scale_view.num_elements() != 1 {
+        return Err(bounds_err(
+            scale_view.name(),
+            size_of::<f32>(),
+            scale_view.byte_len(),
+            format!(
+                "NVFP4 global scale '{}' must contain exactly 1 element, got {} (shape {:?})",
+                scale_view.name(),
+                scale_view.num_elements(),
+                scale_view.shape()
+            ),
+        ));
+    }
+    let shape = scale_view.shape();
+    let valid_scalar_shape = shape.is_empty() || shape.iter().all(|&dim| dim == 1);
+    if !valid_scalar_shape {
+        return Err(bounds_err(
+            scale_view.name(),
+            size_of::<f32>(),
+            scale_view.byte_len(),
+            format!(
+                "NVFP4 global scale '{}' shape {shape:?} is not scalar",
+                scale_view.name()
+            ),
+        ));
+    }
+    let vals = decode_all_finite(&scale_view, arch)?;
+    let scale = vals[0];
+    if !scale.is_finite() {
+        return Err(bounds_err(
+            scale_view.name(),
+            size_of::<f32>(),
+            scale_view.byte_len(),
+            format!(
+                "NVFP4 global scale '{}' must be finite, got {scale}",
+                scale_view.name()
+            ),
+        ));
+    }
+    Ok(scale)
+}
+
+fn validate_block_decoded(
+    name: &str,
+    raw_len: usize,
+    block_idx: usize,
+    vals: &[f32],
+) -> Result<(), K3Error> {
+    for (lane, &w) in vals.iter().enumerate() {
+        if !w.is_finite() {
+            return Err(bounds_err(
+                name,
+                size_of::<f32>(),
+                raw_len,
+                format!(
+                    "non-finite decoded weight ({w}) in '{name}' at block {block_idx}, lane {lane}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_nvfp4_block_checked(
+    name: &str,
+    raw: &[u8],
+    block_idx: usize,
+    offset: usize,
+    global_scale: f32,
+) -> Result<[f32; 16], K3Error> {
+    let block: &[u8; 9] = raw
+        .get(offset..offset + 9)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| {
+            bounds_err(
+                name,
+                offset + 9,
+                raw.len(),
+                format!("NVFP4 tensor '{name}' truncated at block {block_idx}"),
+            )
+        })?;
+    let vals = decode_nvfp4_block(block, global_scale);
+    validate_block_decoded(name, raw.len(), block_idx, &vals)?;
+    Ok(vals)
+}
+
+fn decode_mxfp8_block_checked(
+    name: &str,
+    raw: &[u8],
+    block_idx: usize,
+    offset: usize,
+) -> Result<[f32; 32], K3Error> {
+    let block: &[u8; 33] = raw
+        .get(offset..offset + 33)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| {
+            bounds_err(
+                name,
+                offset + 33,
+                raw.len(),
+                format!("MXFP8 tensor '{name}' truncated at block {block_idx}"),
+            )
+        })?;
+    let vals = decode_mxfp8_block(block);
+    validate_block_decoded(name, raw.len(), block_idx, &vals)?;
+    Ok(vals)
+}
+
+/// Validates a microfloat (`NVFP4`/`MXFP8`) matrix buffer and row alignment before block streaming.
+fn validate_microfloat_matrix(
+    name: &str,
+    quant: QuantType,
+    rows: usize,
+    cols: usize,
+    raw: &[u8],
+    global_scale: f32,
+) -> Result<(usize, usize), K3Error> {
+    if !global_scale.is_finite() {
+        return Err(bounds_err(
+            name,
+            size_of::<f32>(),
+            raw.len(),
+            format!("non-finite global scale ({global_scale}) for '{name}'"),
+        ));
+    }
+    let blk = quant.block_elements();
+    if cols % blk != 0 {
+        return Err(bounds_err(
+            name,
+            0,
+            raw.len(),
+            format!(
+                "{} matrix '{name}' row width {cols} is not divisible by block size {blk}",
+                quant.as_str()
+            ),
+        ));
+    }
+    let elems = checked_mul(name, rows, cols)?;
+    let req_bytes = quant.storage_bytes(name, elems)?;
+    if raw.len() < req_bytes {
+        return Err(bounds_err(
+            name,
+            req_bytes,
+            raw.len(),
+            format!(
+                "{} matrix '{name}' buffer length {} < required {req_bytes}",
+                quant.as_str(),
+                raw.len()
+            ),
+        ));
+    }
+    let blocks_per_row = cols / blk;
+    let row_bytes = checked_mul(name, blocks_per_row, quant.block_bytes())?;
+    Ok((blocks_per_row, row_bytes))
+}
+
+fn matvec_microfloat_streaming(
+    out: &mut [f32],
+    matrix: &MatrixSlice<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let (blocks_per_row, row_bytes) = validate_microfloat_matrix(
+        matrix.name,
+        matrix.quant,
+        matrix.rows,
+        matrix.cols,
+        matrix.raw,
+        matrix.global_scale,
+    )?;
+    let blk = matrix.quant.block_elements();
+    let blk_bytes = matrix.quant.block_bytes();
+    for (r, out_slot) in out.iter_mut().enumerate() {
+        let row_off = r * row_bytes;
+        let mut acc = 0.0_f32;
+        for b in 0..blocks_per_row {
+            let block_idx = r * blocks_per_row + b;
+            let off = row_off + b * blk_bytes;
+            let in_slice = &input[b * blk..(b + 1) * blk];
+            match matrix.quant {
+                QuantType::NVFP4 => {
+                    let vals = decode_nvfp4_block_checked(
+                        matrix.name,
+                        matrix.raw,
+                        block_idx,
+                        off,
+                        matrix.global_scale,
+                    )?;
+                    for (&w, &x) in vals.iter().zip(in_slice.iter()) {
+                        acc += w * x;
+                    }
+                }
+                QuantType::MXFP8 => {
+                    let vals = decode_mxfp8_block_checked(matrix.name, matrix.raw, block_idx, off)?;
+                    for (&w, &x) in vals.iter().zip(in_slice.iter()) {
+                        acc += w * x;
+                    }
+                }
+                _ => unreachable!("matvec_microfloat_streaming called with non-microfloat quant"),
+            }
+        }
+        *out_slot = acc;
+    }
+    Ok(())
+}
+
+fn matmul_microfloat_streaming(
+    out: &mut [f32],
+    matrix: &MatrixSlice<'_>,
+    input: &[f32],
+    seq_len: usize,
+) -> Result<(), K3Error> {
+    let _ = validate_microfloat_matrix(
+        matrix.name,
+        matrix.quant,
+        matrix.rows,
+        matrix.cols,
+        matrix.raw,
+        matrix.global_scale,
+    )?;
+    #[cfg(not(miri))]
+    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return out
+            .par_chunks_exact_mut(matrix.rows)
+            .zip(input.par_chunks_exact(matrix.cols))
+            .try_for_each(|(dst_row, src_row)| {
+                matvec_microfloat_streaming(dst_row, matrix, src_row)
+            });
+    }
+    for t in 0..seq_len {
+        let src_row = &input[t * matrix.cols..(t + 1) * matrix.cols];
+        let dst_row = &mut out[t * matrix.rows..(t + 1) * matrix.rows];
+        matvec_microfloat_streaming(dst_row, matrix, src_row)?;
+    }
+    Ok(())
 }
 
 /// Evaluates `QuickGELU` (`x * sigmoid(1.702 * x)`) in-place across finite activations.
@@ -357,6 +649,9 @@ pub(crate) fn decode_all_finite(view: &TensorView<'_>, arch: &str) -> Result<Vec
         QuantType::BF16 => {
             decode_u16_float_view(view, raw, &mut out, bf16_to_f32_ieee)?;
         }
+        QuantType::NVFP4 | QuantType::MXFP8 => {
+            decode_microfloat_all(view, raw, &mut out)?;
+        }
         #[cfg(feature = "with-kernels")]
         quant => {
             let blk = quant.block_elements();
@@ -392,6 +687,45 @@ pub(crate) fn decode_all_finite(view: &TensorView<'_>, arch: &str) -> Result<Vec
 
     validate_finite_slice(view.name(), &out)?;
     Ok(out)
+}
+
+fn decode_microfloat_all(
+    view: &TensorView<'_>,
+    raw: &[u8],
+    out: &mut [f32],
+) -> Result<(), K3Error> {
+    let quant = view.quant();
+    let total = out.len();
+    let req = quant.storage_bytes(view.name(), total)?;
+    if raw.len() < req {
+        return Err(bounds_err(
+            view.name(),
+            req,
+            raw.len(),
+            format!(
+                "{} tensor '{}' byte length {} < {req}",
+                quant.as_str(),
+                view.name(),
+                raw.len()
+            ),
+        ));
+    }
+    match quant {
+        QuantType::NVFP4 => {
+            for b in 0..(total / 16) {
+                let vals = decode_nvfp4_block_checked(view.name(), raw, b, b * 9, 1.0_f32)?;
+                out[b * 16..(b + 1) * 16].copy_from_slice(&vals);
+            }
+        }
+        QuantType::MXFP8 => {
+            for b in 0..(total / 32) {
+                let vals = decode_mxfp8_block_checked(view.name(), raw, b, b * 33)?;
+                out[b * 32..(b + 1) * 32].copy_from_slice(&vals);
+            }
+        }
+        _ => unreachable!("decode_microfloat_all called with non-microfloat quant"),
+    }
+    Ok(())
 }
 
 fn decode_u16_float_view(
@@ -625,6 +959,7 @@ pub(crate) struct MatrixSlice<'a> {
     rows: usize,
     cols: usize,
     raw: &'a [u8],
+    global_scale: f32,
 }
 
 impl<'a> MatrixSlice<'a> {
@@ -640,14 +975,56 @@ impl<'a> MatrixSlice<'a> {
             rows: expected_rows,
             cols: expected_cols,
             raw: view.as_bytes(),
+            global_scale: 1.0_f32,
         })
     }
 
-    pub(crate) fn split_fused_3way(
+    pub(crate) fn from_view_with_weights(
+        view: &TensorView<'a>,
+        weights: &dyn ModelWeights,
+        expected_rows: usize,
+        expected_cols: usize,
+        arch: &str,
+    ) -> Result<Self, K3Error> {
+        let mut mat = Self::from_view(view, expected_rows, expected_cols)?;
+        if view.quant() == QuantType::NVFP4 {
+            mat.global_scale = resolve_nvfp4_global_scale(weights, view.name(), arch)?;
+        }
+        Ok(mat)
+    }
+
+    pub(crate) fn split_fused_3way_with_weights(
+        view: &TensorView<'a>,
+        weights: &dyn ModelWeights,
+        attn_dim: usize,
+        in_dim: usize,
+        arch: &str,
+    ) -> Result<[Self; 3], K3Error> {
+        let global_scale = if view.quant() == QuantType::NVFP4 {
+            resolve_nvfp4_global_scale(weights, view.name(), arch)?
+        } else {
+            1.0_f32
+        };
+        Self::split_fused_3way_with_scale(view, attn_dim, in_dim, global_scale)
+    }
+
+    fn split_fused_3way_with_scale(
         view: &TensorView<'a>,
         attn_dim: usize,
         in_dim: usize,
+        global_scale: f32,
     ) -> Result<[Self; 3], K3Error> {
+        if !global_scale.is_finite() {
+            return Err(bounds_err(
+                view.name(),
+                size_of::<f32>(),
+                view.byte_len(),
+                format!(
+                    "non-finite global scale ({global_scale}) for '{}'",
+                    view.name()
+                ),
+            ));
+        }
         let total_out = checked_mul(view.name(), 3, attn_dim)?;
         validate_2d_linear_shape(view, total_out, in_dim)?;
         let quant = view.quant();
@@ -685,6 +1062,7 @@ impl<'a> MatrixSlice<'a> {
                 rows: attn_dim,
                 cols: in_dim,
                 raw: &raw[..part_bytes],
+                global_scale,
             },
             Self {
                 name: view.name(),
@@ -692,6 +1070,7 @@ impl<'a> MatrixSlice<'a> {
                 rows: attn_dim,
                 cols: in_dim,
                 raw: &raw[part_bytes..2 * part_bytes],
+                global_scale,
             },
             Self {
                 name: view.name(),
@@ -699,6 +1078,7 @@ impl<'a> MatrixSlice<'a> {
                 rows: attn_dim,
                 cols: in_dim,
                 raw: &raw[2 * part_bytes..3 * part_bytes],
+                global_scale,
             },
         ])
     }
@@ -826,6 +1206,7 @@ pub(crate) fn matvec_slice(
             matrix.raw,
             input,
         )?,
+        QuantType::NVFP4 | QuantType::MXFP8 => matvec_microfloat_streaming(out, matrix, input)?,
         #[cfg(not(feature = "with-kernels"))]
         QuantType::F16 | QuantType::BF16 => matvec_half_portable(
             out,
@@ -971,6 +1352,8 @@ pub(crate) fn linear_forward_seq(
         matvec_slice(out, matrix, input, arch)?;
     } else if matrix.quant == QuantType::F32 {
         matmul_f32_batched_checked(out, matrix, input, seq_len)?;
+    } else if matches!(matrix.quant, QuantType::NVFP4 | QuantType::MXFP8) {
+        matmul_microfloat_streaming(out, matrix, input, seq_len)?;
     } else {
         #[cfg(feature = "with-kernels")]
         {
@@ -1433,6 +1816,63 @@ pub(crate) fn linear_forward_seq_transposed(
     validate_finite_slice(matrix.name, out)
 }
 
+fn matvec_transposed_microfloat(
+    out: &mut [f32],
+    matrix: &MatrixSlice<'_>,
+    input: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<(), K3Error> {
+    let scale = if matrix.quant == QuantType::NVFP4 {
+        matrix.global_scale
+    } else {
+        1.0_f32
+    };
+    let (blocks_per_row, row_bytes) = validate_microfloat_matrix(
+        matrix.name,
+        matrix.quant,
+        in_dim,
+        out_dim,
+        matrix.raw,
+        scale,
+    )?;
+    for (r, &x) in input.iter().enumerate() {
+        let row_off = r * row_bytes;
+        for b in 0..blocks_per_row {
+            let block_idx = r * blocks_per_row + b;
+            match matrix.quant {
+                QuantType::NVFP4 => {
+                    let vals = decode_nvfp4_block_checked(
+                        matrix.name,
+                        matrix.raw,
+                        block_idx,
+                        row_off + b * 9,
+                        scale,
+                    )?;
+                    let dst = &mut out[b * 16..(b + 1) * 16];
+                    for (slot, &w) in dst.iter_mut().zip(vals.iter()) {
+                        *slot += x * w;
+                    }
+                }
+                QuantType::MXFP8 => {
+                    let vals = decode_mxfp8_block_checked(
+                        matrix.name,
+                        matrix.raw,
+                        block_idx,
+                        row_off + b * 33,
+                    )?;
+                    let dst = &mut out[b * 32..(b + 1) * 32];
+                    for (slot, &w) in dst.iter_mut().zip(vals.iter()) {
+                        *slot += x * w;
+                    }
+                }
+                _ => unreachable!("matvec_transposed_microfloat called with non-microfloat quant"),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn matvec_transposed_slice(
     out: &mut [f32],
     matrix: &MatrixSlice<'_>,
@@ -1504,6 +1944,9 @@ fn matvec_transposed_slice(
                     *dst += x * w;
                 }
             }
+        }
+        QuantType::NVFP4 | QuantType::MXFP8 => {
+            matvec_transposed_microfloat(out, matrix, input, in_dim, out_dim)?;
         }
         #[cfg(feature = "with-kernels")]
         quant => {
